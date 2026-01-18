@@ -234,3 +234,160 @@ public func fm_session_stream(
 public func fm_session_cancel_stream(sessionPtr: UnsafeMutableRawPointer) {
     TaskManager.shared.cancel(for: sessionPtr)
 }
+
+// MARK: - Tool Support
+
+/// Error type for Rust tool failures
+private struct RustToolError: Error, LocalizedError {
+    let message: String
+
+    var errorDescription: String? { message }
+}
+
+/// Dynamic tool that bridges to Rust callbacks
+///
+/// Uses a single optional string argument. The tool's description should
+/// explain what argument is expected (if any).
+///
+/// Limitations:
+/// - The on-device model has a limited context window; avoid registering many tools
+/// - Keep tool descriptions concise to preserve context space
+@available(macOS 26.0, iOS 26.0, *)
+private final class RustTool: Tool, @unchecked Sendable {
+    typealias Output = String
+
+    let name: String
+    let description: String
+
+    private let toolIndex: Int
+    private let callbackPtr: UnsafeMutableRawPointer
+    private let userData: UnsafeMutableRawPointer
+
+    /// Single optional string argument for the tool
+    @Generable
+    struct Arguments {
+        @Guide(description: "The argument value for this tool, if required")
+        var argument: String?
+    }
+
+    init(
+        name: String,
+        description: String,
+        toolIndex: Int,
+        callbackPtr: UnsafeMutableRawPointer,
+        userData: UnsafeMutableRawPointer
+    ) {
+        self.name = name
+        self.description = description
+        self.toolIndex = toolIndex
+        self.callbackPtr = callbackPtr
+        self.userData = userData
+    }
+
+    func call(arguments: Arguments) async throws -> String {
+        // Cast the callback pointer to the correct function type
+        typealias CallbackType = @convention(c) (
+            UnsafeMutableRawPointer,
+            Int,
+            UnsafePointer<CChar>?,
+            UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
+        ) -> UnsafeMutablePointer<CChar>?
+
+        let callback = unsafeBitCast(callbackPtr, to: CallbackType.self)
+
+        var errorPtr: UnsafeMutablePointer<CChar>? = nil
+
+        let resultPtr: UnsafeMutablePointer<CChar>?
+        if let arg = arguments.argument {
+            resultPtr = arg.withCString { argPtr in
+                callback(userData, toolIndex, argPtr, &errorPtr)
+            }
+        } else {
+            resultPtr = callback(userData, toolIndex, nil, &errorPtr)
+        }
+
+        // Check for error
+        if let errorPtr = errorPtr {
+            let errorMessage = String(cString: errorPtr)
+            free(errorPtr)
+            throw RustToolError(message: errorMessage)
+        }
+
+        // Check for result
+        guard let resultPtr = resultPtr else {
+            throw RustToolError(message: "Tool returned nil without error")
+        }
+
+        let result = String(cString: resultPtr)
+        free(resultPtr)
+        return result
+    }
+}
+
+/// Tool definition parsed from tab-delimited format
+private struct ParsedToolDefinition {
+    let name: String
+    let description: String
+}
+
+/// Parse tool definitions from tab-delimited format: "name\tdescription\n..."
+private func parseToolDefinitions(_ input: String) -> [ParsedToolDefinition] {
+    return input.split(separator: "\n").compactMap { line in
+        let parts = line.split(separator: "\t", maxSplits: 1)
+        guard parts.count == 2 else { return nil }
+        return ParsedToolDefinition(
+            name: String(parts[0]),
+            description: String(parts[1])
+        )
+    }
+}
+
+/// Create a session with tools
+///
+/// - Parameters:
+///   - instructions: Optional system instructions (null-terminated C string)
+///   - toolDefinitions: Tab-delimited tool definitions (name\tdescription per line)
+///   - toolCallback: C function pointer for tool invocation
+///   - userData: Opaque pointer passed to callback (typically Rust ToolRegistry)
+/// - Returns: Session pointer or nil on failure
+@_cdecl("fm_create_session_with_tools")
+public func fm_create_session_with_tools(
+    instructions: UnsafePointer<CChar>?,
+    toolDefinitions: UnsafePointer<CChar>,
+    toolCallback: UnsafeMutableRawPointer,
+    userData: UnsafeMutableRawPointer
+) -> UnsafeMutableRawPointer? {
+    guard #available(macOS 26.0, iOS 26.0, *) else {
+        return nil
+    }
+
+    // Parse tool definitions from tab-delimited format
+    let definitionsStr = String(cString: toolDefinitions)
+    let definitions = parseToolDefinitions(definitionsStr)
+
+    if definitions.isEmpty {
+        return nil
+    }
+
+    // Create RustTool wrappers
+    let tools: [any Tool] = definitions.enumerated().map { index, def in
+        RustTool(
+            name: def.name,
+            description: def.description,
+            toolIndex: index,
+            callbackPtr: toolCallback,
+            userData: userData
+        )
+    }
+
+    // Create session with tools
+    let session: LanguageModelSession
+    if let instructions = instructions {
+        let instructionsStr = String(cString: instructions)
+        session = LanguageModelSession(tools: tools, instructions: instructionsStr)
+    } else {
+        session = LanguageModelSession(tools: tools)
+    }
+
+    return Unmanaged.passRetained(session).toOpaque()
+}

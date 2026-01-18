@@ -116,7 +116,9 @@
 mod error;
 mod ffi;
 mod session;
+mod tool;
 
 // Public API exports
 pub use error::{Error, Result};
 pub use session::LanguageModelSession;
+pub use tool::{Tool, ToolDefinition};

@@ -87,6 +87,7 @@ For complete examples, see the [examples](./examples) directory:
 - [`response.rs`](./examples/response.rs) - Blocking response generation
 - [`stream_response.rs`](./examples/stream_response.rs) - Streaming responses
 - [`transcript_persistence.rs`](./examples/transcript_persistence.rs) - Save/restore sessions
+- [`tool_calling.rs`](./examples/tool_calling.rs) - Custom tool definitions
 
 ## Error Handling
 

@@ -2,7 +2,9 @@
 
 use crate::error::{Error, Result};
 use crate::ffi;
+use crate::tool::{Tool, ToolRegistry};
 use std::ffi::CString;
+use std::os::raw::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -21,6 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 ///
 /// - [`LanguageModelSession::new()`] - Create without instructions
 /// - [`LanguageModelSession::with_instructions()`] - Create with system prompt
+/// - [`LanguageModelSession::with_tools()`] - Create with tools (and optional instructions)
 /// - [`LanguageModelSession::from_transcript_json()`] - Restore from saved transcript
 ///
 /// # Getting Responses
@@ -36,7 +39,13 @@ use std::sync::{Arc, Condvar, Mutex};
 /// - [`stream_response()`](Self::stream_response) for streaming
 /// - [`transcript_json()`](Self::transcript_json) and [`from_transcript_json()`](Self::from_transcript_json) for persistence
 pub struct LanguageModelSession {
+    /// Opaque pointer to Swift LanguageModelSession
     ptr: NonNull<std::ffi::c_void>,
+    /// Optional tool registry (must outlive the Swift session)
+    /// Stored here to ensure proper drop order: Swift session is destroyed
+    /// in Drop::drop() before this field is dropped.
+    #[allow(dead_code)]
+    tool_registry: Option<Box<ToolRegistry>>,
 }
 
 // Safety: The Swift LanguageModelSession is thread-safe (@unchecked Sendable)
@@ -115,8 +124,116 @@ impl LanguageModelSession {
         };
 
         NonNull::new(ptr)
-            .map(|ptr| Self { ptr })
+            .map(|ptr| Self {
+                ptr,
+                tool_registry: None,
+            })
             .ok_or_else(|| Error::InternalError("Failed to create session".into()))
+    }
+
+    /// Creates a new language model session with tools
+    ///
+    /// Tools allow the model to execute custom logic during generation.
+    /// The model autonomously decides when to call tools based on their
+    /// name and description.
+    ///
+    /// # Limitations
+    ///
+    /// The on-device model has a very limited context window:
+    ///
+    /// - **Use 1-2 simple tools** per session for best reliability
+    /// - **Keep descriptions concise** to preserve context space
+    /// - **Create fresh sessions** for unrelated queries to avoid transcript buildup
+    /// - Complex tool configurations may fail with "Exceeded model context window size"
+    ///
+    /// See [`Tool`] trait documentation for more details on limitations.
+    ///
+    /// # Arguments
+    ///
+    /// * `tools` - Vector of tools the model can invoke
+    /// * `instructions` - Optional system prompt, or `None` for no instructions
+    ///
+    /// # Errors
+    ///
+    /// * `Error::ModelNotAvailable` - If Apple Intelligence is not enabled
+    /// * `Error::InvalidInput` - If instructions contain a null byte
+    /// * `Error::InternalError` - If session creation fails
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use fm_bindings::{LanguageModelSession, Tool, ToolDefinition, Result};
+    ///
+    /// struct WeatherTool;
+    ///
+    /// impl Tool for WeatherTool {
+    ///     fn definition(&self) -> ToolDefinition {
+    ///         ToolDefinition {
+    ///             name: "getWeather".into(),
+    ///             description: "Return current temperature for a city. Argument: city name.".into(),
+    ///         }
+    ///     }
+    ///
+    ///     fn call(&self, argument: Option<&str>) -> Result<String> {
+    ///         let city = argument.unwrap_or("Unknown");
+    ///         Ok(format!("{}: 22°C", city))
+    ///     }
+    /// }
+    ///
+    /// let session = LanguageModelSession::with_tools(
+    ///     vec![Box::new(WeatherTool)],
+    ///     Some("You are a helpful weather assistant."),
+    /// )?;
+    /// let response = session.response("What's the weather in Tokyo?")?;
+    /// # Ok::<(), fm_bindings::Error>(())
+    /// ```
+    pub fn with_tools(tools: Vec<Box<dyn Tool>>, instructions: Option<&str>) -> Result<Self> {
+        if !unsafe { ffi::fm_check_availability() } {
+            return Err(Error::ModelNotAvailable);
+        }
+
+        if tools.is_empty() {
+            // No tools, just create a regular session
+            return Self::with_instructions_opt(instructions);
+        }
+
+        let c_instructions = match instructions {
+            Some(s) => Some(
+                CString::new(s)
+                    .map_err(|_| Error::InvalidInput("Instructions contain null byte".into()))?,
+            ),
+            None => None,
+        };
+
+        // Create the tool registry
+        let registry = Box::new(ToolRegistry::new(tools));
+        let definitions = registry.definitions_for_swift();
+        let c_definitions = CString::new(definitions)
+            .map_err(|_| Error::InternalError("Tool definitions contain null byte".into()))?;
+
+        // Get raw pointer to registry for the callback
+        let registry_ptr = &*registry as *const ToolRegistry as *mut c_void;
+
+        // Cast the callback function to a raw pointer for Swift
+        let callback_ptr = tool_call_callback as *mut c_void;
+
+        let ptr = unsafe {
+            ffi::fm_create_session_with_tools(
+                c_instructions
+                    .as_ref()
+                    .map_or(std::ptr::null(), |s| s.as_ptr()),
+                c_definitions.as_ptr(),
+                callback_ptr,
+                registry_ptr,
+            )
+        };
+
+        NonNull::new(ptr)
+            .map(|ptr| Self {
+                ptr,
+                tool_registry: Some(registry),
+            })
+            .ok_or_else(|| Error::InternalError("Failed to create session with tools".into()))
     }
 
     /// Creates a session from a serialized transcript JSON
@@ -153,7 +270,10 @@ impl LanguageModelSession {
         let ptr = unsafe { ffi::fm_create_session_from_transcript(c_json.as_ptr()) };
 
         NonNull::new(ptr)
-            .map(|ptr| Self { ptr })
+            .map(|ptr| Self {
+                ptr,
+                tool_registry: None,
+            })
             .ok_or_else(|| Error::InternalError("Failed to restore session from transcript".into()))
     }
 
@@ -549,6 +669,68 @@ extern "C" fn stream_error_callback(
             }
             stream_state.finished = true;
             cvar.notify_all();
+        }
+    }
+}
+
+// =============================================================================
+// C Callback for tool calls
+// =============================================================================
+
+/// Callback invoked by Swift when the model wants to call a tool
+///
+/// - user_data: pointer to ToolRegistry
+/// - tool_index: index of the tool to call
+/// - argument: optional string argument (may be null)
+/// - out_error: receives error message on failure
+/// - Returns: result string on success, NULL on error
+extern "C" fn tool_call_callback(
+    user_data: *mut c_void,
+    tool_index: usize,
+    argument: *const std::os::raw::c_char,
+    out_error: *mut *mut std::os::raw::c_char,
+) -> *mut std::os::raw::c_char {
+    if user_data.is_null() {
+        return std::ptr::null_mut();
+    }
+
+    unsafe {
+        // Get reference to registry (we don't take ownership - it's owned by LanguageModelSession)
+        let registry = &*(user_data as *const ToolRegistry);
+
+        // Parse optional argument
+        let arg = if argument.is_null() {
+            None
+        } else {
+            let s = std::ffi::CStr::from_ptr(argument).to_string_lossy();
+            if s.is_empty() { None } else { Some(s) }
+        };
+
+        // Call the tool
+        match registry.call(tool_index, arg.as_deref()) {
+            Ok(result) => {
+                // Return result as C string (caller must free)
+                match CString::new(result) {
+                    Ok(c_result) => c_result.into_raw(),
+                    Err(_) => {
+                        if !out_error.is_null()
+                            && let Ok(err) = CString::new("Result contains null byte")
+                        {
+                            *out_error = err.into_raw();
+                        }
+                        std::ptr::null_mut()
+                    }
+                }
+            }
+            Err(e) => {
+                // Set error message
+                if !out_error.is_null()
+                    && let Ok(err) = CString::new(e.to_string())
+                {
+                    *out_error = err.into_raw();
+                }
+                std::ptr::null_mut()
+            }
         }
     }
 }

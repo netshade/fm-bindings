@@ -64,6 +64,22 @@ unsafe extern "C" {
     /// The caller owns the returned session and must call fm_destroy_session to free it.
     pub fn fm_create_session_from_transcript(transcript_json: *const c_char) -> SessionPtr;
 
+    /// Create a new LanguageModelSession with tools
+    ///
+    /// - instructions: null-terminated C string for system instructions, or NULL for none
+    /// - tool_definitions_json: null-terminated JSON array of tool definitions
+    /// - tool_callback: function pointer for tool invocation (cast to raw pointer for Swift)
+    /// - user_data: opaque pointer passed to tool_callback
+    /// - Returns: opaque session pointer, or NULL on failure
+    ///
+    /// The caller owns the returned session and must call fm_destroy_session to free it.
+    pub fn fm_create_session_with_tools(
+        instructions: *const c_char,
+        tool_definitions_json: *const c_char,
+        tool_callback: *mut c_void,
+        user_data: *mut c_void,
+    ) -> SessionPtr;
+
     /// Destroy a session and free its resources
     ///
     /// - session: session pointer from fm_create_session or fm_create_session_from_transcript
